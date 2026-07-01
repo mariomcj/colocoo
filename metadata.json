@@ -1,6 +1,6 @@
 {
   "name": "ColoCoo Rodovia",
   "description": "Conversor e Localizador de Coordenadas em Rodovias Federais do Paraná",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["geolocation"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

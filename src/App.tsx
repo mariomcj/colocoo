@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import L from "leaflet";
 // @ts-ignore
-import logoImg from "./assets/images/app_logo_1781803664279.jpg";
+import logoImg from "./assets/images/bitmap_1781806092177.jpg";
 import {
   LatLng,
   dmsToDecimal,
@@ -260,6 +260,68 @@ export default function App() {
   const [isLoading, setIsLoading] = useState(false);
   const [queryResult, setQueryResult] = useState<QueryResult | null>(null);
   const [errorMessage, setErrorMessage] = useState("");
+  const [isLocating, setIsLocating] = useState(false);
+
+  // Handle HTML5 Geolocation API high-precision query
+  const handleOndeEstou = () => {
+    if (!navigator.geolocation) {
+      setErrorMessage("Erro: Seu navegador não suporta a API de Geolocalização.");
+      return;
+    }
+
+    setIsLocating(true);
+    setErrorMessage("");
+
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        const lat = position.coords.latitude;
+        const lng = position.coords.longitude;
+
+        // Populate decimal input exactly
+        setRawDecimalInput(`${lat}, ${lng}`);
+
+        // Update inputs for other formats synchronously
+        const dmsStr = formatToDmsString(lat, lng);
+        setRawDmsInput(dmsStr);
+
+        try {
+          const utmObj = convertWgs84ToUtm22S(lng, lat);
+          setRawUtmInput(`${utmObj.x.toFixed(2)} ${utmObj.y.toFixed(2)}`);
+        } catch {
+          // Keep default if coords are outside UTM zone 22S
+        }
+
+        // Set the precise coordinates directly
+        setCurrentWgs84({ lat, lng });
+
+        // Auto-select decimal input type to show the loaded data clearly
+        setInputType("wgs84_dd");
+        setIsLocating(false);
+      },
+      (error) => {
+        setIsLocating(false);
+        switch (error.code) {
+          case error.PERMISSION_DENIED:
+            setErrorMessage("Permissão negada. Ative as permissões de geolocalização no seu navegador e tente novamente.");
+            break;
+          case error.POSITION_UNAVAILABLE:
+            setErrorMessage("Localização indisponível. O dispositivo não conseguiu determinar sua posição precisa.");
+            break;
+          case error.TIMEOUT:
+            setErrorMessage("Tempo limite esgotado. A busca pela sua localização demorou muito.");
+            break;
+          default:
+            setErrorMessage("Ocorreu um erro desconhecido ao acessar sua localização.");
+            break;
+        }
+      },
+      {
+        enableHighAccuracy: true,
+        timeout: 12000,
+        maximumAge: 0
+      }
+    );
+  };
 
   // Batch query state
   const [batchRawText, setBatchRawText] = useState("");
@@ -861,14 +923,36 @@ export default function App() {
                       <label className="block text-xs font-bold text-slate-700 mb-1.5">
                         Coordenadas em Graus Decimais (Lat, Lng)
                       </label>
-                      <input
-                        id="raw-decimal-input"
-                        type="text"
-                        value={rawDecimalInput}
-                        onChange={(e) => setRawDecimalInput(e.target.value)}
-                        className="w-full p-3 bg-slate-50 border border-slate-200 rounded-lg text-sm font-mono focus:bg-white focus:outline-hidden text-slate-800 focus:border-blue-300 transition-colors"
-                        placeholder="Ex: -25.298049, -50.637571"
-                      />
+                      <div className="flex gap-2">
+                        <input
+                          id="raw-decimal-input"
+                          type="text"
+                          value={rawDecimalInput}
+                          onChange={(e) => setRawDecimalInput(e.target.value)}
+                          className="flex-1 p-3 bg-slate-50 border border-slate-200 rounded-lg text-sm font-mono focus:bg-white focus:outline-hidden text-slate-800 focus:border-blue-300 transition-colors"
+                          placeholder="Ex: -25.298049, -50.637571"
+                        />
+                        <button
+                          id="btn-onde-estou-decimal"
+                          type="button"
+                          onClick={handleOndeEstou}
+                          disabled={isLocating}
+                          className="px-4 bg-slate-150 hover:bg-slate-200 border border-slate-200 hover:border-slate-300 rounded-lg text-xs font-bold text-slate-700 hover:text-slate-900 transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer shadow-xs disabled:opacity-50 select-none"
+                          title="Obter minha localização atual precisa"
+                        >
+                          {isLocating ? (
+                            <>
+                              <div className="w-3.5 h-3.5 border-2 border-slate-300 border-t-blue-600 rounded-full animate-spin"></div>
+                              <span>Buscando...</span>
+                            </>
+                          ) : (
+                            <>
+                              <MapPin className="w-3.5 h-3.5 text-blue-600 animate-pulse" />
+                              <span>Onde estou</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
                       <span className="block text-[10px] text-slate-400 mt-1">
                         Formato: Latitude, Longitude (ex: -25.298049, -50.637571)
                       </span>
@@ -880,14 +964,36 @@ export default function App() {
                       <label className="block text-xs font-bold text-slate-700 mb-1.5">
                         Coordenadas em Graus, Minutos e Segundos (GMS)
                       </label>
-                      <input
-                        id="raw-dms-input"
-                        type="text"
-                        value={rawDmsInput}
-                        onChange={(e) => setRawDmsInput(e.target.value)}
-                        className="w-full p-3 bg-slate-50 border border-slate-200 rounded-lg text-sm font-mono focus:bg-white focus:outline-hidden text-slate-800 focus:border-blue-300 transition-colors"
-                        placeholder={`Ex: 25°17'53.0"S 50°38'15.3"W`}
-                      />
+                      <div className="flex gap-2">
+                        <input
+                          id="raw-dms-input"
+                          type="text"
+                          value={rawDmsInput}
+                          onChange={(e) => setRawDmsInput(e.target.value)}
+                          className="flex-1 p-3 bg-slate-50 border border-slate-200 rounded-lg text-sm font-mono focus:bg-white focus:outline-hidden text-slate-800 focus:border-blue-300 transition-colors"
+                          placeholder={`Ex: 25°17'53.0"S 50°38'15.3"W`}
+                        />
+                        <button
+                          id="btn-onde-estou-dms"
+                          type="button"
+                          onClick={handleOndeEstou}
+                          disabled={isLocating}
+                          className="px-4 bg-slate-150 hover:bg-slate-200 border border-slate-200 hover:border-slate-300 rounded-lg text-xs font-bold text-slate-700 hover:text-slate-900 transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer shadow-xs disabled:opacity-50 select-none"
+                          title="Obter minha localização atual precisa"
+                        >
+                          {isLocating ? (
+                            <>
+                              <div className="w-3.5 h-3.5 border-2 border-slate-300 border-t-blue-600 rounded-full animate-spin"></div>
+                              <span>Buscando...</span>
+                            </>
+                          ) : (
+                            <>
+                              <MapPin className="w-3.5 h-3.5 text-blue-600 animate-pulse" />
+                              <span>Onde estou</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
                       <span className="block text-[10px] text-slate-400 mt-1">
                         Formato: Graus°Minutos'Segundos"Hemisfério (ex: 25°17'53.0"S 50°38'15.3"W)
                       </span>
@@ -899,14 +1005,36 @@ export default function App() {
                       <label className="block text-xs font-bold text-slate-700 mb-1.5">
                         Coordenadas UTM Fuso 22S (Easting Northing)
                       </label>
-                      <input
-                        id="raw-utm-input"
-                        type="text"
-                        value={rawUtmInput}
-                        onChange={(e) => setRawUtmInput(e.target.value)}
-                        className="w-full p-3 bg-slate-50 border border-slate-200 rounded-lg text-sm font-mono focus:bg-white focus:outline-hidden text-slate-800 focus:border-blue-300 transition-colors"
-                        placeholder="Ex: 536482.80 7201999.02"
-                      />
+                      <div className="flex gap-2">
+                        <input
+                          id="raw-utm-input"
+                          type="text"
+                          value={rawUtmInput}
+                          onChange={(e) => setRawUtmInput(e.target.value)}
+                          className="flex-1 p-3 bg-slate-50 border border-slate-200 rounded-lg text-sm font-mono focus:bg-white focus:outline-hidden text-slate-800 focus:border-blue-300 transition-colors"
+                          placeholder="Ex: 536482.80 7201999.02"
+                        />
+                        <button
+                          id="btn-onde-estou-utm"
+                          type="button"
+                          onClick={handleOndeEstou}
+                          disabled={isLocating}
+                          className="px-4 bg-slate-150 hover:bg-slate-200 border border-slate-200 hover:border-slate-300 rounded-lg text-xs font-bold text-slate-700 hover:text-slate-900 transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer shadow-xs disabled:opacity-50 select-none"
+                          title="Obter minha localização atual precisa"
+                        >
+                          {isLocating ? (
+                            <>
+                              <div className="w-3.5 h-3.5 border-2 border-slate-300 border-t-blue-600 rounded-full animate-spin"></div>
+                              <span>Buscando...</span>
+                            </>
+                          ) : (
+                            <>
+                              <MapPin className="w-3.5 h-3.5 text-blue-600 animate-pulse" />
+                              <span>Onde estou</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
                       <span className="block text-[10px] text-slate-400 mt-1">
                         Formato: Easting Northing (ex: 536482.80 7201999.02)
                       </span>
