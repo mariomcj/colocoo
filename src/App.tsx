@@ -12,7 +12,10 @@ import {
   Clock,
   ExternalLink,
   ChevronRight,
-  Route
+  Route,
+  Database,
+  History,
+  FileDown
 } from "lucide-react";
 import L from "leaflet";
 // @ts-ignore
@@ -70,6 +73,36 @@ interface BatchRecord {
   status: string;
   error?: string;
   result?: QueryResult;
+}
+
+interface SessionRecord {
+  id: string;
+  timestamp: string;
+  queryMode: "Individual" | "Lote";
+  inputRaw: string;
+  inputType: CoordType;
+  outputType: CoordType;
+  outputCoordStr: string;
+  lat: number;
+  lng: number;
+  dmsStr: string;
+  utmX: number;
+  utmY: number;
+  status: string;
+  rodovia: string;
+  km: string;
+  superficie: string;
+  tipoTrecho: string;
+  administracao: string;
+  municipio: string;
+  codSnv: string;
+  faixaDominio: string;
+  nOac: string;
+  nConexoes: string;
+  distanciaPistaM: string;
+  ponteMaisProxima: string;
+  distanciaPelaRodoviaKm: string;
+  trechoEixo: string;
 }
 
 // Singular and compound coordinate string parsers
@@ -261,6 +294,26 @@ export default function App() {
   const [queryResult, setQueryResult] = useState<QueryResult | null>(null);
   const [errorMessage, setErrorMessage] = useState("");
   const [isLocating, setIsLocating] = useState(false);
+
+  // Session consultation records for CSV export
+  const [sessionRecords, setSessionRecords] = useState<SessionRecord[]>(() => {
+    try {
+      const saved = sessionStorage.getItem("colocoo_session_records");
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [showSessionDetails, setShowSessionDetails] = useState(false);
+
+  // Keep sessionStorage in sync
+  useEffect(() => {
+    try {
+      sessionStorage.setItem("colocoo_session_records", JSON.stringify(sessionRecords));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [sessionRecords]);
 
   // Handle HTML5 Geolocation API high-precision query
   const handleOndeEstou = () => {
@@ -518,8 +571,65 @@ export default function App() {
         const errJson = await response.json();
         throw new Error(errJson.error || "Erro desconhecido do servidor.");
       }
-      const data = await response.json();
+      const data: QueryResult = await response.json();
       setQueryResult(data);
+
+      // Append this consultation with all resolved data to session history
+      const now = new Date();
+      const timestamp = now.toLocaleDateString("pt-BR") + " " + now.toLocaleTimeString("pt-BR");
+
+      let currentInputRaw = "";
+      if (inputType === "wgs84_dd" || inputType === "sirgas2000_dd") currentInputRaw = rawDecimalInput;
+      else if (inputType === "wgs84_dms" || inputType === "sirgas2000_dms") currentInputRaw = rawDmsInput;
+      else if (inputType === "utm22s") currentInputRaw = rawUtmInput;
+
+      let convertedOutStr = "";
+      try {
+        if (outputType === "wgs84_dd" || outputType === "sirgas2000_dd") {
+          convertedOutStr = `${currentWgs84.lat.toFixed(6)}, ${currentWgs84.lng.toFixed(6)}`;
+        } else if (outputType === "wgs84_dms" || outputType === "sirgas2000_dms") {
+          convertedOutStr = formatToDmsString(currentWgs84.lat, currentWgs84.lng);
+        } else if (outputType === "utm22s") {
+          const utm = convertWgs84ToUtm22S(currentWgs84.lng, currentWgs84.lat);
+          convertedOutStr = `${utm.x.toFixed(2)} ${utm.y.toFixed(2)}`;
+        }
+      } catch {
+        convertedOutStr = "Conversão Falhou";
+      }
+
+      const utmObj = convertWgs84ToUtm22S(currentWgs84.lng, currentWgs84.lat);
+
+      const newSessionRecord: SessionRecord = {
+        id: `sess-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        timestamp,
+        queryMode: "Individual",
+        inputRaw: currentInputRaw,
+        inputType,
+        outputType,
+        outputCoordStr: convertedOutStr,
+        lat: currentWgs84.lat,
+        lng: currentWgs84.lng,
+        dmsStr: formatToDmsString(currentWgs84.lat, currentWgs84.lng),
+        utmX: utmObj.x,
+        utmY: utmObj.y,
+        status: data.isStrictlyInside ? "Localizado" : "Proximidade",
+        rodovia: data.zone?.rodovia || "N/A",
+        km: (data.zone?.km || "N/A").toLowerCase(),
+        superficie: data.zone?.superficie || "N/A",
+        tipoTrecho: data.zone?.tipo_trx || "N/A",
+        administracao: data.zone?.administra || "N/A",
+        municipio: data.zone?.municipio || "N/A",
+        codSnv: data.zone?.cod_snv || "N/A",
+        faixaDominio: data.zone?.fd || "N/A",
+        nOac: data.zone?.n_oac || "0",
+        nConexoes: data.zone?.n_conexoes || "0",
+        distanciaPistaM: (data.roadDistanceToUser * 1000).toFixed(1),
+        ponteMaisProxima: data.closestBridge ? `${data.closestBridge.id} (${data.closestBridge.name || data.closestBridge.id_n_s_oae || 'OAE'})` : "Não Identificada",
+        distanciaPelaRodoviaKm: data.closestBridge ? data.closestBridge.roadDistanceKm.toFixed(3) : "N/A",
+        trechoEixo: data.closestBridge?.trecho || "Não Definido"
+      };
+
+      setSessionRecords(prev => [...prev, newSessionRecord]);
     } catch (err: any) {
       setErrorMessage(`Falha na consulta espacial: ${err.message || err}`);
     } finally {
@@ -681,12 +791,166 @@ export default function App() {
         });
       });
 
+      // Append all batch consultations to the sessionRecords history
+      const now = new Date();
+      const timestamp = now.toLocaleDateString("pt-BR") + " " + now.toLocaleTimeString("pt-BR");
+      const newBatchSessionRecords: SessionRecord[] = [];
+
+      serverResults.forEach(res => {
+        if (res.success && res.queryPoint) {
+          let outCoordStr = "";
+          let utmX = 0;
+          let utmY = 0;
+          try {
+            const wLng = res.queryPoint.lng;
+            const wLat = res.queryPoint.lat;
+            const utm = convertWgs84ToUtm22S(wLng, wLat);
+            utmX = utm.x;
+            utmY = utm.y;
+            if (outputType === "wgs84_dd" || outputType === "sirgas2000_dd") {
+              outCoordStr = `${wLat.toFixed(6)}, ${wLng.toFixed(6)}`;
+            } else if (outputType === "wgs84_dms" || outputType === "sirgas2000_dms") {
+              outCoordStr = formatToDmsString(wLat, wLng);
+            } else if (outputType === "utm22s") {
+              outCoordStr = `${utm.x.toFixed(2)} ${utm.y.toFixed(2)}`;
+            }
+          } catch {
+            outCoordStr = "Conversão Falhou";
+          }
+
+          newBatchSessionRecords.push({
+            id: `sess-batch-${Date.now()}-${res.id}-${Math.random().toString(36).substring(2, 5)}`,
+            timestamp,
+            queryMode: "Lote",
+            inputRaw: res.originalInput || "",
+            inputType,
+            outputType,
+            outputCoordStr: outCoordStr,
+            lat: res.queryPoint.lat,
+            lng: res.queryPoint.lng,
+            dmsStr: formatToDmsString(res.queryPoint.lat, res.queryPoint.lng),
+            utmX,
+            utmY,
+            status: res.isStrictlyInside ? "Localizado" : "Proximidade",
+            rodovia: res.zone?.rodovia || "N/A",
+            km: (res.zone?.km || "N/A").toLowerCase(),
+            superficie: res.zone?.superficie || "N/A",
+            tipoTrecho: res.zone?.tipo_trx || "N/A",
+            administracao: res.zone?.administra || "N/A",
+            municipio: res.zone?.municipio || "N/A",
+            codSnv: res.zone?.cod_snv || "N/A",
+            faixaDominio: res.zone?.fd || "N/A",
+            nOac: res.zone?.n_oac || "0",
+            nConexoes: res.zone?.n_conexoes || "0",
+            distanciaPistaM: res.roadDistanceToUser ? (res.roadDistanceToUser * 1000).toFixed(1) : "0",
+            ponteMaisProxima: res.closestBridge ? `${res.closestBridge.id} (${res.closestBridge.name || res.closestBridge.id_n_s_oae || 'OAE'})` : "Não Identificada",
+            distanciaPelaRodoviaKm: res.closestBridge ? res.closestBridge.roadDistanceKm.toFixed(3) : "N/A",
+            trechoEixo: res.closestBridge?.trecho || "Não Definido"
+          });
+        }
+      });
+
+      if (newBatchSessionRecords.length > 0) {
+        setSessionRecords(prev => [...prev, ...newBatchSessionRecords]);
+      }
+
       setBatchFinished(true);
       setProgressPercent(100);
     } catch (err: any) {
       alert(`Falha no processamento em lote: ${err.message || err}`);
     } finally {
       setIsBatchProcessing(false);
+    }
+  };
+
+  // Helper for displaying friendly coordinate system names with EPSG codes in CSV
+  const getCoordTypeName = (type: CoordType): string => {
+    switch (type) {
+      case "wgs84_dd": return "WGS 84 - Graus Decimais (EPSG:4326)";
+      case "wgs84_dms": return "WGS 84 - GMS (EPSG:4326)";
+      case "sirgas2000_dd": return "SIRGAS 2000 - Graus Decimais (EPSG:4674)";
+      case "sirgas2000_dms": return "SIRGAS 2000 - GMS (EPSG:4674)";
+      case "utm22s": return "SIRGAS 2000 / UTM Fuso 22 Sul (EPSG:31982)";
+      default: return type;
+    }
+  };
+
+  // Download complete session data in CSV format with requested schema
+  const downloadSessionCSV = () => {
+    if (sessionRecords.length === 0) {
+      alert("Nenhuma consulta foi realizada nesta sessão ainda.");
+      return;
+    }
+
+    // Standard RFC-4180 CSV with UTF-8 BOM for Microsoft Excel PT-BR compatibility
+    let csvContent = "data:text/csv;charset=utf-8,\uFEFF";
+    const headers = [
+      "Data_Hora",
+      "Modo_Consulta",
+      "Entrada_Original",
+      "Tipo_Coordenada_Entrada",
+      "Coordenada_Saida_Convertida",
+      "Tipo_Coordenada_Saída",
+      "Status_Localizacao",
+      "Rodovia",
+      "Quilometro",
+      "Superficie",
+      "Tipo_Trecho",
+      "Administracao",
+      "Municipio",
+      "Codigo_SNV",
+      "Faixa_Dominio",
+      "N_OAC_no_km",
+      "N_Conexoes_no_km",
+      "OAE_Ponte_Mais_Proxima",
+      "Distancia_ate_OAE_km"
+    ];
+
+    csvContent += headers.join(";") + "\n";
+
+    sessionRecords.forEach(rec => {
+      const row = [
+        `"${rec.timestamp}"`,
+        `"${rec.queryMode}"`,
+        `"${(rec.inputRaw || "").replace(/"/g, '""')}"`,
+        `"${getCoordTypeName(rec.inputType)}"`,
+        `"${(rec.outputCoordStr || '').replace(/"/g, '""')}"`,
+        `"${getCoordTypeName(rec.outputType)}"`,
+        `"${rec.status}"`,
+        `"${(rec.rodovia || 'N/A').replace(/"/g, '""')}"`,
+        `"${(rec.km || 'N/A').replace(/"/g, '""')}"`,
+        `"${(rec.superficie || 'N/A').replace(/"/g, '""')}"`,
+        `"${(rec.tipoTrecho || 'N/A').replace(/"/g, '""')}"`,
+        `"${(rec.administracao || 'N/A').replace(/"/g, '""')}"`,
+        `"${(rec.municipio || 'N/A').replace(/"/g, '""')}"`,
+        `"${(rec.codSnv || 'N/A').replace(/"/g, '""')}"`,
+        `"${(rec.faixaDominio || 'N/A').replace(/"/g, '""')}"`,
+        `"${rec.nOac || '0'}"`,
+        `"${rec.nConexoes || '0'}"`,
+        `"${(rec.ponteMaisProxima || 'N/A').replace(/"/g, '""')}"`,
+        `"${rec.distanciaPelaRodoviaKm || 'N/A'}"`
+      ];
+      csvContent += row.join(";") + "\n";
+    });
+
+    const encodedUri = encodeURI(csvContent);
+    const link = document.createElement("a");
+    const now = new Date();
+    const dateStr = now.toISOString().slice(0, 10);
+    const timeStr = `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
+    link.setAttribute("href", encodedUri);
+    link.setAttribute("download", `dados_sessao_colocoo_rodovias_${dateStr}_${timeStr}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  const clearSessionRecords = () => {
+    if (window.confirm("Deseja realmente limpar todas as consultas salvas nesta sessão?")) {
+      setSessionRecords([]);
+      try {
+        sessionStorage.removeItem("colocoo_session_records");
+      } catch {}
     }
   };
 
@@ -815,6 +1079,16 @@ export default function App() {
           </div>
           
           <div className="flex items-center gap-2.5">
+            {sessionRecords.length > 0 && (
+              <button
+                onClick={downloadSessionCSV}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 text-xs font-bold transition-all cursor-pointer shadow-2xs"
+                title="Clique para baixar o CSV com os dados consultados na sessão"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Sessão ({sessionRecords.length})</span>
+              </button>
+            )}
             <a 
               href="https://www.google.com/maps/d/edit?mid=1dMFl2J4OgFayf_h0SelrmjDJ5PUyYvs&usp=sharing"
               target="_blank"
@@ -1468,6 +1742,146 @@ export default function App() {
             </div>
           </div>
         )}
+
+        {/* Session Wide Data & Export Section */}
+        <section className="mt-8 bg-white border border-slate-200 rounded-2xl shadow-xs overflow-hidden transition-all">
+          <div className="p-6 md:p-7">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-start sm:items-center gap-3">
+                <div className="p-2.5 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-150 shrink-0">
+                  <Database className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2.5 flex-wrap">
+                    <h2 className="text-base font-bold text-slate-800 tracking-tight">
+                      Dados da Sessão
+                    </h2>
+                    <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold ${
+                      sessionRecords.length > 0
+                        ? "bg-emerald-100 text-emerald-800 border border-emerald-200"
+                        : "bg-slate-100 text-slate-500 border border-slate-200"
+                    }`}>
+                      {sessionRecords.length} {sessionRecords.length === 1 ? "consulta registrada" : "consultas registradas"}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-0.5 font-medium leading-relaxed">
+                    Histórico consolidado com todos os dados espaciais e conversões de todas as consultas efetuadas nesta sessão.
+                  </p>
+                </div>
+              </div>
+
+              {/* Action Buttons */}
+              <div className="flex items-center gap-2.5 flex-wrap">
+                {sessionRecords.length > 0 && (
+                  <>
+                    <button
+                      id="btn-toggle-session-view"
+                      onClick={() => setShowSessionDetails(!showSessionDetails)}
+                      className="px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold transition-all cursor-pointer shadow-xs"
+                    >
+                      {showSessionDetails ? "Ocultar tabela" : `Ver lista (${sessionRecords.length})`}
+                    </button>
+                    <button
+                      id="btn-clear-session-data"
+                      onClick={clearSessionRecords}
+                      className="p-2.5 rounded-xl border border-rose-200 bg-rose-50/50 hover:bg-rose-100 text-rose-600 text-xs font-bold transition-all cursor-pointer"
+                      title="Limpar histórico da sessão"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </>
+                )}
+
+                {/* Requested "Baixar dados da sessão" button */}
+                <button
+                  id="btn-download-session-csv"
+                  onClick={downloadSessionCSV}
+                  disabled={sessionRecords.length === 0}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-bold text-xs shadow-xs hover:shadow-md transition-all duration-200 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed select-none"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Baixar dados da sessão</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Collapsible Session Records Table */}
+            {showSessionDetails && sessionRecords.length > 0 && (
+              <div className="mt-5 pt-5 border-t border-slate-100">
+                <div className="overflow-x-auto rounded-xl border border-slate-200 max-h-80 overflow-y-auto">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200 sticky top-0 z-10 text-[11px] uppercase tracking-wider">
+                      <tr>
+                        <th className="py-2.5 px-3">#</th>
+                        <th className="py-2.5 px-3">Data / Hora</th>
+                        <th className="py-2.5 px-3">Modo</th>
+                        <th className="py-2.5 px-3">Entrada Original</th>
+                        <th className="py-2.5 px-3">Tipo Entrada</th>
+                        <th className="py-2.5 px-3">Saída Convertida</th>
+                        <th className="py-2.5 px-3">Tipo Saída</th>
+                        <th className="py-2.5 px-3">Status</th>
+                        <th className="py-2.5 px-3">Rodovia</th>
+                        <th className="py-2.5 px-3">km</th>
+                        <th className="py-2.5 px-3">Superfície</th>
+                        <th className="py-2.5 px-3">Tipo Trecho</th>
+                        <th className="py-2.5 px-3">Administração</th>
+                        <th className="py-2.5 px-3">Município</th>
+                        <th className="py-2.5 px-3">Código SNV</th>
+                        <th className="py-2.5 px-3">Faixa Domínio</th>
+                        <th className="py-2.5 px-3">OAC</th>
+                        <th className="py-2.5 px-3">Conexões</th>
+                        <th className="py-2.5 px-3">Ponte / OAE</th>
+                        <th className="py-2.5 px-3 text-right">Dist. OAE (km)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 text-xs">
+                      {sessionRecords.map((rec, index) => (
+                        <tr key={rec.id} className="hover:bg-slate-50/50">
+                          <td className="py-2 px-3 font-mono font-bold text-slate-400">{index + 1}</td>
+                          <td className="py-2 px-3 font-mono text-slate-500 text-[11px] whitespace-nowrap">{rec.timestamp}</td>
+                          <td className="py-2 px-3 font-semibold text-slate-600">{rec.queryMode}</td>
+                          <td className="py-2 px-3 font-mono text-slate-700 text-[11px] truncate max-w-[130px]" title={rec.inputRaw}>
+                            {rec.inputRaw || `${rec.lat.toFixed(5)}, ${rec.lng.toFixed(5)}`}
+                          </td>
+                          <td className="py-2 px-3 text-slate-600 text-[11px] whitespace-nowrap">{getCoordTypeName(rec.inputType)}</td>
+                          <td className="py-2 px-3 font-mono text-slate-800 text-[11px] font-medium whitespace-nowrap">{rec.outputCoordStr}</td>
+                          <td className="py-2 px-3 text-slate-600 text-[11px] whitespace-nowrap">{getCoordTypeName(rec.outputType)}</td>
+                          <td className="py-2 px-3">
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                              rec.status === "Localizado"
+                                ? "bg-emerald-50 text-emerald-700"
+                                : rec.status === "Proximidade"
+                                ? "bg-amber-50 text-amber-700"
+                                : "bg-slate-100 text-slate-500"
+                            }`}>
+                              {rec.status}
+                            </span>
+                          </td>
+                          <td className="py-2 px-3 font-bold text-slate-800 whitespace-nowrap">{rec.rodovia}</td>
+                          <td className="py-2 px-3 font-mono text-slate-600 whitespace-nowrap">{rec.km}</td>
+                          <td className="py-2 px-3 text-slate-600 text-[11px] whitespace-nowrap">{rec.superficie}</td>
+                          <td className="py-2 px-3 text-slate-600 text-[11px] whitespace-nowrap">{rec.tipoTrecho}</td>
+                          <td className="py-2 px-3 text-slate-600 text-[11px] whitespace-nowrap">{rec.administracao}</td>
+                          <td className="py-2 px-3 font-semibold text-slate-700 truncate max-w-[110px]" title={rec.municipio}>{rec.municipio}</td>
+                          <td className="py-2 px-3 font-mono text-slate-600 truncate max-w-[120px]">{rec.codSnv}</td>
+                          <td className="py-2 px-3 text-slate-600 text-[11px] whitespace-nowrap">{rec.faixaDominio}</td>
+                          <td className="py-2 px-3 text-slate-600 font-mono text-center">{rec.nOac}</td>
+                          <td className="py-2 px-3 text-slate-600 font-mono text-center">{rec.nConexoes}</td>
+                          <td className="py-2 px-3 font-mono text-[10px] text-slate-600 truncate max-w-[140px]" title={rec.ponteMaisProxima}>
+                            {rec.ponteMaisProxima}
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono font-bold text-indigo-600 whitespace-nowrap">
+                            {rec.distanciaPelaRodoviaKm}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
 
       </main>
     </div>
